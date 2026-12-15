@@ -1,0 +1,318 @@
+# OnePlus 13 · Linux 6.18 · GitHub 托管云端编译（ubuntu-24.04，不走自托管 runner）
+# 参考 fastbuild_6.12.69_gki.yml 的云端环境/工具链/ccache 思路，适配本项目：
+#   - 环境：ubuntu-24.04 + apt 安装 LLVM 22 工具链与构建依赖 + Rust/BTF 主机工具（带 cache）
+#   - 源码：opt/pins.py 跟随锁定（或 upstream）→ scripts/fetch.sh 拉取
+#   - 编译：保持本项目现有流程（opt/apply.sh 注入、GKI、各模块、boot 镜像、QEMU 预检、AVB 封装）
+#   - 不启用 memcomp / PGO 等实验开关；不引入 susfs/kpm/压缩算法等额外补丁
+name: OnePlus 13 6.18 云端编译
+
+on:
+  workflow_dispatch:
+    inputs:
+      daily_mode:
+        description: '日用模式：构建期去掉 op13_hold_reboot=1、op13_deadline=60 与覆盖性 panic=0'
+        type: boolean
+        default: true
+      kernel_suffix:
+        description: '内核后缀（默认 oneplus13-4k-aosp17；同步用于 Artifact 名与 uname -r LOCALVERSION）'
+        type: string
+        default: 'oneplus13-4k-aosp17'
+      pins:
+        description: '外部源码：follow=按 opt/pins.conf 跟随各仓库最新提交；upstream=用上游 scripts/fetch.sh 的锁定值'
+        type: choice
+        options:
+          - follow
+          - upstream
+        default: follow
+      upload_image:
+        description: '把 96 MiB 直刷镜像传进 artifact（云端上传很快；不勾则只传日志与内核配置）'
+        type: boolean
+        default: true
+
+concurrency:
+  group: kbuild-618-cloud
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write
+    env:
+      TZ: Asia/Shanghai
+      LC_ALL: C.UTF-8
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPRESS: 'true'
+      LIBCLANG_PATH: /usr/lib/llvm-22/lib
+      # 托管 runner 4 vCPU / 16 GB：内核与模块编译用 4 并发，ThinLTO 后端限制 2 并发避免 OOM
+      JOBS: '4'
+      OP13_LTO_JOBS: '2'
+      OP13_PERF: '1'
+      OP13_LOGGER: ${{ inputs.daily_mode && '0' || '1' }}
+      KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
+      DAILY_MODE: ${{ inputs.daily_mode }}
+      # 云端不启用实验开关；不使用自托管机上的绝对路径缓存
+      OP13_MEMCOMP: '0'
+      OP13_PGO: 'off'
+      OP13_NO_VENDOR_CACHE: '1'
+      AVB_TOOLS: ${{ github.workspace }}/out/avb-tools
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/share/swift /usr/local/.ghcup
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      # 16 GB 内存 + /mnt 临时盘上的 swap：ThinLTO 链接吃内存（参考上游 build.yml）
+      - name: Swap
+        run: |
+          sudo swapoff -a || true
+          avail=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
+          size=$(( avail - 8 < 32 ? avail - 8 : 32 ))
+          [ "$size" -ge 16 ] || { echo "::error::only ${avail}G free on /mnt, no room for 16G of swap"; exit 1; }
+          sudo fallocate -l "${size}G" /mnt/op13.swap && sudo chmod 600 /mnt/op13.swap
+          sudo mkswap -q /mnt/op13.swap && sudo swapon /mnt/op13.swap
+          free -h; df -h /mnt
+
+      - name: Restore host tools (pahole, bindgen)
+        uses: actions/cache@v4
+        with:
+          path: ~/host-tools
+          key: host-tools-pahole1.30-bindgen0.72.1-noble
+
+      - name: Host packages and toolchain
+        run: |
+          # LLVM 22（apt.llvm.org）：Android android17-6.18 用的就是 clang 22 系；Ubuntu 24.04 自带只到 19
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev cmake cpio lz4 zstd \
+            ccache kmod python3 clang-22 lld-22 llvm-22 qemu-system-arm
+          /usr/lib/llvm-22/bin/clang --version | head -1
+
+          # pahole 1.30（Ubuntu 1.25 写出的 BTF 会被 6.18 resolve_btfids 拒绝；缓存在 ~/host-tools）
+          T=$HOME/host-tools
+          if [ ! -x "$T/bin/pahole" ]; then
+            git clone -q --depth 1 --branch v1.30 --recurse-submodules --shallow-submodules \
+              https://github.com/acmel/dwarves /tmp/dwarves
+            cmake -S /tmp/dwarves -B /tmp/dwarves/build -DCMAKE_BUILD_TYPE=Release -D__LIB=lib \
+              -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$T" > /dev/null
+            make -C /tmp/dwarves/build -j"$(nproc)" > /dev/null
+            make -C /tmp/dwarves/build install > /dev/null
+          fi
+          echo "$T/bin" >> "$GITHUB_PATH"
+          export PATH=$T/bin:$PATH
+          pahole --version
+
+          # Rust（CONFIG_RUST；android17-6.18 用 1.91.1）与 bindgen 0.72.1（需要 clang 22 libclang）
+          rustup toolchain install 1.91.1 --profile minimal --component rust-src --component rustfmt > /dev/null
+          rustup default 1.91.1
+          [ -x "$T/bin/bindgen" ] || cargo install -q bindgen-cli --version 0.72.1 --locked --root "$T"
+          rustc --version; bindgen --version
+
+      - name: ccache 配置
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -o compression=true
+          ccache -s
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-cloud-${{ github.run_id }}
+          restore-keys: |
+            ccache-cloud-
+
+      - name: 拉取源码（pins + fetch.sh）
+        run: |
+          set -euo pipefail
+          python3 -I opt/pins.py --mode "${{ inputs.pins }}" .
+          bash opt/check_pins.sh
+          bash scripts/fetch.sh
+          # Rust 门禁（与自托管流程一致）
+          PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
+            make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
+          echo "=== 工具链 ==="
+          clang --version | head -n 1
+          ld.lld --version
+          pahole --version
+          rustc --version
+          bindgen --version
+          df -h
+
+      - name: 构建期注入 opt/apply.sh
+        run: |
+          set -euo pipefail
+          DAILY_MODE=${{ inputs.daily_mode }} bash opt/apply.sh
+          echo "=== git diff --stat scripts/ tools/（留证）==="
+          git diff --stat -- scripts/ tools/
+
+      - name: Build GKI kernel
+        id: gki
+        run: bash scripts/build_gki.sh
+
+      - name: Build SoC modules (sun)
+        id: soc
+        continue-on-error: true
+        run: bash scripts/build_soc.sh
+
+      - name: Build techpack modules (sun)
+        id: tp
+        continue-on-error: true
+        run: bash scripts/build_tp.sh
+
+      - name: Build OnePlus boot modules
+        id: oplus
+        continue-on-error: true
+        run: bash scripts/build_oplus.sh
+
+      - name: Build OnePlus extra modules (touch)
+        id: extra
+        continue-on-error: true
+        run: bash scripts/build_extra.sh
+
+      - name: Build every other OnePlus driver and WALT
+        id: vendor
+        continue-on-error: true
+        run: bash scripts/build_vendor.sh
+
+      - name: op13 → op15 回退检查
+        id: fallback
+        continue-on-error: true
+        run: bash scripts/check_op15_fallback.sh out/vendor-log/summary.txt
+
+      - name: Display driver (the OnePlus 13's, with OnePlus' extension)
+        id: display
+        continue-on-error: true
+        run: bash scripts/build_display.sh
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-cloud-${{ github.run_id }}
+
+      - name: Boot image
+        id: bootimg
+        run: |
+          set -euo pipefail
+          bash scripts/build_bootimg.sh
+          ls -l out/boot/boot-full.img
+
+      - name: QEMU 虚拟开机预检
+        id: qemu
+        run: |
+          set -euo pipefail
+          LOG=out/boot/qemu-smoke.log
+          : > "$LOG"
+          echo "QEMU: 运行 12 秒虚拟开机（-nographic -no-reboot）"
+          timeout 12 qemu-system-aarch64 -M virt,virtualization=on -cpu max -m 2048 -smp 2 -nographic -no-reboot \
+            -kernel out/gki/arch/arm64/boot/Image \
+            -append "earlycon=pl011,0x09000000 console=ttyAMA0 loglevel=6 ramoops.mem_size=0 rdinit=/nonexistent" \
+            < /dev/null > "$LOG" 2>&1 || true
+          fail=
+          if grep -qE "Internal error: Oops|kernel BUG at|Unable to handle kernel|alloc_slab_page|Initramfs unpacking failed" "$LOG"; then
+            echo "::error::QEMU 预检命中极早期崩溃关键字"; fail=1
+          fi
+          if grep -qE "BPF: Invalid|sched_ext: Failed to register kfunc" "$LOG"; then
+            echo "::error::QEMU 预检命中 vmlinux BTF/BPF 校验失败"
+            grep -nE "BPF:|sched_ext:" "$LOG" | head -n 15 || true; fail=1
+          fi
+          if ! grep -q "Unable to mount root fs" "$LOG"; then
+            echo "::error::QEMU 预检未命中 \"Unable to mount root fs\"（内核未走到挂根阶段）"; fail=1
+          fi
+          if grep -qE '^\-e NOMOUNT$' opt/gki.conf && ! grep -q "Key type nomount registered" "$LOG"; then
+            echo "::error::QEMU 预检：-e NOMOUNT 已启用但日志没有 \"Key type nomount registered\""; fail=1
+          fi
+          if [ -n "$fail" ]; then
+            echo "---- qemu-smoke.log 末 40 行 ----"
+            tail -n 40 "$LOG" || true
+            exit 1
+          fi
+          echo "QEMU 预检通过：无早期崩溃与 BTF/BPF 报错，已走到挂根，NOMOUNT 就绪"
+
+      - name: AVB 96 MiB 直刷封装 (opt/pack_avb.sh)
+        id: avb
+        run: bash opt/pack_avb.sh
+
+      - name: 还原上游 scripts/ tools/
+        if: always()
+        run: |
+          git checkout -- scripts/ tools/
+          git diff --stat -- scripts/ tools/
+          [ -d src/KernelSU-LKM/.git ] && git -C src/KernelSU-LKM checkout -q -- kernel/runtime/ksud_integration.c 2>/dev/null || true
+
+      - name: Collect
+        id: collect
+        if: always()
+        run: |
+          REL=$(cat out/gki/include/config/kernel.release 2>/dev/null || true)
+          printf '%s' "$REL" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$' || REL="6.18-unknown-${KERNEL_SUFFIX:-oneplus13-4k-aosp17}"
+          echo "rel=$REL" >> "$GITHUB_OUTPUT"
+          ccache -s || true
+          rm -rf dist
+          mkdir -p dist/gki dist/logs
+          cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
+            out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
+          [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
+          if [ "${{ steps.bootimg.outcome }}" = success ]; then
+            cp -f out/boot/boot-full.img dist/ 2>/dev/null || true
+          else
+            echo "::warning::本次 Boot image 未成功（${{ steps.bootimg.outcome }}），不收集旧镜像"
+          fi
+          if [ "${{ steps.bootimg.outcome }}" = success ] && [ "${{ steps.avb.outcome }}" = success ]; then
+            cp -f out/boot/boot-full-flash-avb.img out/boot/boot-full-flash-avb.info out/boot/boot-full-flash-avb.sha256 dist/ 2>/dev/null || true
+          fi
+          cp -f out/boot/*.txt out/boot/*.log out/boot/*.info out/boot/*.sha256 dist/logs/ 2>/dev/null || true
+          cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
+          cp out/*.log out/*.txt src/pins.lock dist/logs/ 2>/dev/null || true
+          cp -r out/vendor-log out/tp-log out/oplus-log out/extra-log out/display-log out/walt-log dist/logs/ 2>/dev/null || true
+          rm -f dist/logs/display-log/*.ko 2>/dev/null || true
+          cp out/vendor/modules.json out/vendor/plan.txt out/soc-kconfig/.config dist/logs/ 2>/dev/null || true
+          echo "=== dist ==="
+          du -sh dist/* 2>/dev/null || true
+
+      - name: Upload artifact
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android17-${{ steps.collect.outputs.rel }}-cloud
+          path: |
+            ${{ inputs.upload_image && 'dist/boot-full-flash-avb.img' || 'dist/gki/kernel.release' }}
+            dist/boot-full.img
+            dist/logs/
+            dist/gki/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Result
+        if: always()
+        run: |
+          set +e
+          fail=
+          for s in "GKI kernel=${{ steps.gki.outcome }}" "SoC modules=${{ steps.soc.outcome }}" \
+              "techpack modules=${{ steps.tp.outcome }}" "OnePlus boot modules=${{ steps.oplus.outcome }}" \
+              "OnePlus extra modules=${{ steps.extra.outcome }}" "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" \
+              "op13 → op15 fallback check=${{ steps.fallback.outcome }}" "display driver=${{ steps.display.outcome }}" \
+              "boot image=${{ steps.bootimg.outcome }}" "QEMU smoke=${{ steps.qemu.outcome }}" "AVB pack=${{ steps.avb.outcome }}"; do
+            [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
+          done
+          SZ=$(stat -c %s out/boot/boot-full-flash-avb.img 2>/dev/null || echo 0)
+          if [ "$SZ" != "100663296" ]; then
+            echo "::error::boot-full-flash-avb.img 大小 $SZ != 100663296"
+            fail=1
+          fi
+          grep -qE 'VBMeta size:[[:space:]]+[1-9][0-9]* bytes' out/boot/boot-full-flash-avb.info 2>/dev/null \
+            || { echo "::error::AVB info 缺少合法的 VBMeta size"; fail=1; }
+          [ -z "$fail" ] && echo "every step built; 96 MiB AVB 直刷镜像就绪"
+          [ -z "$fail" ]
