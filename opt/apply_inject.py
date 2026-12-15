@@ -7,7 +7,8 @@ op13 驱动修复（rmnet_shs/perf、mm_osvelte、shutdown_detect、io_metrics�
 - 内置 KernelSU（tiann/KernelSU，src/KernelSU-LKM；版本见 opt/pins.conf）：tools/prep_common.sh 接入源码，
   tools/config_gki.sh 打开 opt/gki.conf 的开关并逐条核对（NoMount 自上游 3b496e4 起由上游内置）
 - 内核名后缀 kernel_suffix 与构建标识：scripts/env.sh、tools/config_gki.sh、scripts/build_gki.sh
-- 模块裁剪 opt/mods-drop.txt：scripts/build_vendor.sh 不编，scripts/build_bootimg.sh 不进镜像
+- 模块裁剪 opt/mods-drop.txt：scripts/build_vendor.sh 不编，scripts/build_bootimg.sh 不进镜像；
+  另可放个人名单 opt/mods-drop.local.txt（存在就并入，单独一个文件，与流程改动/上游名单互不冲突）
 - 构建提速：vendor-prep-cache、pass 1 跳过必败的 peach、strip+sign 并行、不再链接用不上的 boot.img
 - 修复落地检查：上游 oplus_fix.py 对 op13 树的修复必须真的落地（它找不到原文时静默跳过）
 - fork 自己的 vendor 源码修复 opt/vendor_fix.py（只放上游 scripts/vendor_fix.py 没有的）：scripts/build_vendor.sh
@@ -337,8 +338,19 @@ def mods_drop():
     # msm_geni_serial / btpower / bluetooth 不受影响（opt/pgo/mods-drop.txt）。
     if os.environ.get("OP13_PGO", "off") != "off":
         files.append(root / "opt" / "pgo" / "mods-drop.txt")
-    return [ln.strip() for f in files for ln in f.read_text(encoding="utf-8").split("\n")
-            if ln.strip() and not ln.strip().startswith("#")]
+    # 个人名单（不想编的模块）：单独一个文件，不用改 opt/mods-drop.txt，上游改名单或本 fork
+    # 更新流程时不会冲突。存在就生效，不跟着上面两个环境变量开关
+    local = root / "opt" / "mods-drop.local.txt"
+    if local.is_file():
+        files.append(local)
+    # 多份名单可能写同一个模块：按出现顺序去重（否则 build_bootimg 的裁剪字节数会重复统计）
+    out = []
+    for f in files:
+        for ln in f.read_text(encoding="utf-8").split("\n"):
+            ln = ln.strip()
+            if ln and not ln.startswith("#") and ln not in out:
+                out.append(ln)
+    return out
 
 
 def patch_env_sh():
