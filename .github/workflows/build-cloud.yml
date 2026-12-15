@@ -94,7 +94,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev cmake cpio lz4 zstd \
             ccache kmod python3 clang-22 lld-22 llvm-22 qemu-system-arm
+          [ -x /usr/lib/llvm-22/bin/clang ] && [ -x /usr/lib/llvm-22/bin/ld.lld ] \
+            || { echo "::error::LLVM 22 工具链缺失（需要 clang-22 与 lld-22）"; exit 1; }
           /usr/lib/llvm-22/bin/clang --version | head -1
+          /usr/lib/llvm-22/bin/ld.lld --version | head -1
+          # 持久化到后续所有 step（否则 PATH 上的 clang 还是镜像自带的 18，ld.lld 直接找不到）
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
 
           # pahole 1.30（Ubuntu 1.25 写出的 BTF 会被 6.18 resolve_btfids 拒绝；缓存在 ~/host-tools）
           T=$HOME/host-tools
@@ -141,7 +146,10 @@ jobs:
           PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
             make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
           echo "=== 工具链 ==="
+          export PATH="/usr/lib/llvm-22/bin:$HOME/host-tools/bin:$PATH"
+          echo "clang: $(command -v clang)"
           clang --version | head -n 1
+          command -v ld.lld
           ld.lld --version
           pahole --version
           rustc --version
