@@ -3,7 +3,7 @@
 tools/prep_common.sh with OP13_PERF=1 (its configuration: perf/gki.conf, tools/config_gki.sh).
 From walunt236/op13_kernel_6.18 (opt/apply_inject.py), on 6.18.67:
 
-- ADIOS (I/O scheduler) and BBRv3 (TCP congestion control), perf/patches
+- BBRv3 (TCP congestion control), perf/patches
 - code generation for the OnePlus 13's Oryon cores (-mcpu=oryon-1), -O3 on the hot
   paths of the kernel and of 17 vendor modules, 16-byte function alignment, AutoFDO without
   machine-function splitting (not the fork's ThinLTO: GitHub's runner ran out of memory linking it)
@@ -57,7 +57,7 @@ def clang_takes(*flags):
     return r.returncode == 0
 
 
-# ---- ADIOS and BBRv3 ----
+# ---- BBRv3 ----
 def patches():
     for p in sorted(os.listdir(os.path.join(PERF, "patches"))):
         pp = os.path.join(PERF, "patches", p)
@@ -106,7 +106,7 @@ def codegen():
 
     # -O3 on the hot paths (per object, or the whole directory)
     o3 = {
-        "block": ["adios", "blk-cgroup"],
+        "block": ["blk-cgroup"],
         "drivers/android": ["binder", "binder_alloc"],
         "kernel/sched": ["fair", "core"],
         "mm": ["slub", "page_alloc", "memory", "filemap", "memcontrol", "memcontrol-v1", "rmap",
