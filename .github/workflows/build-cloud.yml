@@ -3,7 +3,7 @@
 #   - 环境：ubuntu-24.04 + apt 安装 LLVM 22 工具链与构建依赖 + Rust/BTF 主机工具（带 cache）
 #   - 源码：opt/pins.py 跟随锁定（或 upstream）→ scripts/fetch.sh 拉取
 #   - 编译：保持本项目现有流程（opt/apply.sh 注入、GKI、各模块、boot 镜像、QEMU 预检、AVB 封装）
-#   - 不启用 memcomp / PGO 等实验开关；不引入 susfs/kpm/压缩算法等额外补丁
+#   - memcomp 默认开启（可用输入关闭）；PGO 等其余实验开关关闭；不引入 susfs/kpm/压缩算法等额外补丁
 name: OnePlus 13 6.18 云端编译
 
 on:
@@ -24,6 +24,10 @@ on:
           - follow
           - upstream
         default: follow
+      memcomp:
+        description: 'memcomp 代替 zram（默认开启；去掉一加 hybridswap 等 4 个模块）'
+        type: boolean
+        default: true
       upload_image:
         description: '把 96 MiB 直刷镜像传进 artifact（云端上传很快；不勾则只传日志与内核配置）'
         type: boolean
@@ -54,8 +58,8 @@ jobs:
       OP13_LOGGER: ${{ inputs.daily_mode && '0' || '1' }}
       KERNEL_SUFFIX: ${{ inputs.kernel_suffix || 'oneplus13-4k-aosp17' }}
       DAILY_MODE: ${{ inputs.daily_mode }}
-      # 云端不启用实验开关；不使用自托管机上的绝对路径缓存
-      OP13_MEMCOMP: '0'
+      # memcomp 默认开启；其余实验开关关闭；不使用自托管机上的绝对路径缓存
+      OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
       OP13_PGO: 'off'
       OP13_NO_VENDOR_CACHE: '1'
       AVB_TOOLS: ${{ github.workspace }}/out/avb-tools
