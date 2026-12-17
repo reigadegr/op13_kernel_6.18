@@ -73,6 +73,15 @@ OP13_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # memcomp（workflow 的 memcomp 输入）：opt/memcomp/gki.conf 一起生效、一起核对
 OP13_FORK_CONF=("$OP13_ROOT/opt/gki.conf")
 [ "${OP13_MEMCOMP:-0}" = 1 ] && OP13_FORK_CONF+=("$OP13_ROOT/opt/memcomp/gki.conf")
+# LTO 模式（workflow 的 lto 输入：thin / full / none，默认 thin）
+# full 模式下全程序跨文件内联（叠加 PGO）会让个别独立 kthread（如 f2fs issue_checkpoint_thread，
+# 栈帧 2128 B）略超默认 2048 B；arm64 内核栈为 16 KB，与上游 perf_tune.py 对外置模块一致放宽到 3072 B。
+case "${OP13_LTO:-thin}" in
+thin) printf -- '-d LTO_NONE\n-d LTO_CLANG_FULL\n-e LTO_CLANG_THIN\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
+full) printf -- '-d LTO_NONE\n-d LTO_CLANG_THIN\n-e LTO_CLANG_FULL\n--set-val FRAME_WARN 3072\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
+none) printf -- '-e LTO_NONE\n-d LTO_CLANG_THIN\n-d LTO_CLANG_FULL\n' > "$O/../lto-gki.conf"; OP13_FORK_CONF+=("$O/../lto-gki.conf") ;;
+*) echo "config_gki: invalid OP13_LTO=${OP13_LTO}"; exit 1 ;;
+esac
 # 插桩 PGO（workflow 的 pgo 输入）：gen 打开 CONFIG_PGO_CLANG（-fprofile-generate 收集计数），
 # use 关掉插桩、由 opt/pgo.py 注入 -fprofile-use；两种模式都关 AutoFDO，避免两套 profile 打架
 case "${OP13_PGO:-off}" in
@@ -118,8 +127,8 @@ CONFIG_FORK_CHECK = r'''# ---- op13 fork: opt/gki.conf 关掉了 GENDWARFKSYMS�
 grep -qx -- '-d GENDWARFKSYMS' "$OP13_ROOT/opt/gki.conf" && CHECK=$(echo " $CHECK " | sed -e 's/ GENDWARFKSYMS / /')
 '''
 
-THINLTO_BLOCK = r'''# ---- op13 fork: LTO 链接参数（opt/apply.sh 注入；上游 093bbed 去掉了 ThinLTO，本 fork 保留；开关在 opt/gki.conf）----
-if grep -qxE -- '-e (LTO_CLANG_THIN|LTO_CLANG_FULL)' "$ROOT/opt/gki.conf"; then
+THINLTO_BLOCK = r'''# ---- op13 fork: LTO 链接参数（opt/apply.sh 注入；OP13_LTO=thin/full 时调用 opt/thinlto.py，none 跳过）----
+if [ "${OP13_LTO:-thin}" != none ]; then
 	python3 -I "$ROOT/opt/thinlto.py" "$C"
 fi
 # ---- op13 fork: memcomp（workflow 的 memcomp 输入，OP13_MEMCOMP=1；opt/memcomp/*.patch，不含写回 swap）----
@@ -273,6 +282,8 @@ done <<'OP13FIX'
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
 vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13: rate-limited
+vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c|op13 fork: 6.18 Rust ashmem private_data
+vendor/oplus/kernel/mm/mm_osvelte/proc-memstat.c|op13 fork: 6.18 Rust ashmem private_data
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -568,11 +579,44 @@ def patch_build_bootimg():
     write(rel, s)
 
 
+def patch_perf_tune():
+    """Allow perf/patches/*.patch to fall back to git apply -C1 on minor LTS context drift
+    (e.g. 6.18.68 inet_connection_sock.h trailing context in upstream 0002-bbr3.patch)
+    without modifying upstream perf/."""
+    rel = "tools/perf_tune.py"
+    s = read(rel)
+    if "op13 fork: -C1 fallback" in s:
+        return
+    old = (
+        '        r = subprocess.run(git + ["--check", pp], capture_output=True, text=True)\n'
+        '        if r.returncode:\n'
+        '            sys.exit(f"perf_tune: {p} does not apply:\\n{r.stderr[-1500:]}")\n'
+        '        subprocess.run(git + [pp], check=True)\n'
+    )
+    new = (
+        '        r = subprocess.run(git + ["--check", pp], capture_output=True, text=True)\n'
+        '        if r.returncode:\n'
+        '            # op13 fork: -C1 fallback for minor LTS trailing-context drift (opt/apply_inject.py)\n'
+        '            r1 = subprocess.run(git + ["-C1", "--check", pp], capture_output=True, text=True)\n'
+        '            if r1.returncode == 0:\n'
+        '                subprocess.run(git + ["-C1", pp], check=True)\n'
+        '                changed.append(p)\n'
+        '                continue\n'
+        '            sys.exit(f"perf_tune: {p} does not apply:\\n{r.stderr[-1500:]}")\n'
+        '        subprocess.run(git + [pp], check=True)\n'
+    )
+    if s.count(old) != 1:
+        raise SystemExit("[opt] perf_tune.py: patches() anchor count != 1")
+    write(rel, s.replace(old, new, 1))
+    print("[opt] perf_tune.py: 注入补丁 -C1 上下文回退（适配 6.18.68）")
+
+
 if __name__ == "__main__":
     patch_env_sh()
     patch_config_gki()
     patch_build_gki()
     patch_prep_common()
+    patch_perf_tune()
     patch_build_vendor()
     patch_build_bootimg()
     print("[opt] apply_inject 完成")
